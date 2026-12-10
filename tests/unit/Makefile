@@ -26,7 +26,7 @@ LDFLAGS := -lmbedcrypto -lcjson -lm
 
 SECP256K1_OBJ := secp256k1.o precomputed_ecmult.o precomputed_ecmult_gen.o
 
-TESTS := test_geohash test_identity test_nostr_event test_cashu test_session test_tollgate_client test_lnurl_pay test_lightning_payout test_mcp_handler test_nip04 test_cvm_server test_beacon_price test_market test_mint_health test_mining_payment test_stratum_proxy test_session_payment_method test_tollgate_client_mining test_firewall_sandbox test_relay_selector test_relay_validator test_portal test_stratum_client test_mint_health_core test_client_core test_relay_types test_sub_manager test_deletion test_mining_api test_stratum_pow test_display test_faucet_client test_remote_miner test_ehash_relay test_stratum_bridge test_relay_simulation
+TESTS := test_mining_validation test_geohash test_identity test_nostr_event test_cashu test_session test_tollgate_client test_lnurl_pay test_lightning_payout test_mcp_handler test_nip04 test_cvm_server test_beacon_price test_market test_mint_health test_mining_payment test_stratum_proxy test_session_payment_method test_tollgate_client_mining test_firewall_sandbox test_relay_selector test_relay_validator test_portal test_stratum_client test_mint_health_core test_client_core test_relay_types test_sub_manager test_deletion test_mining_api test_stratum_pow test_display test_faucet_client test_remote_miner test_ehash_relay test_stratum_bridge test_relay_simulation
 
 EHASH_RELAY_SRC := $(REPO_ROOT)/components/ehash_relay/src/ehash_relay.c
 EHASH_RELAY_INC := $(REPO_ROOT)/components/ehash_relay/include
@@ -143,6 +143,9 @@ test_deletion: test_deletion.c $(REPO_ROOT)/components/wisp_relay/relay_types.c
 
 test_mining_api: test_mining_api.c $(TG_CORE_SRC)/tollgate_core.c $(TG_CORE_SRC)/tollgate_core_session.c $(TG_CORE_SRC)/tollgate_core_firewall.c $(TG_CORE_SRC)/tollgate_core_cashu.c $(TG_CORE_SRC)/tollgate_core_mining.c $(TG_CORE_SRC)/tollgate_core_dns.c $(TG_CORE_SRC)/tollgate_core_stratum_proxy.c
 	$(CC) $(CFLAGS) $(TG_CORE_OBJS_CFLAGS) $^ -o $@ $(LDFLAGS)
+
+test_mining_validation: test_mining_validation.c $(TG_CORE_SRC)/tollgate_core_mining.c
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 test_stratum_pow: test_stratum_pow.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)

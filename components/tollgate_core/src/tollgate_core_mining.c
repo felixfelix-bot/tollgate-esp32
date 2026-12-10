@@ -4,6 +4,8 @@
 #include "freertos/task.h"
 #include <string.h>
 #include <math.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/version.h>
 
 static const char *TAG = "tollgate_core_mining";
 
@@ -58,10 +60,23 @@ double tollgate_core_mining_calc_hashprice_override(uint64_t sats_per_ghs_day)
 
 esp_err_t tollgate_core_mining_validate_share(const uint8_t *header80, uint32_t nonce, const uint8_t *target, int target_len)
 {
-    (void)header80;
-    (void)nonce;
-    (void)target;
-    (void)target_len;
+    (void)nonce; /* Header already contains the nonce; never rewrite caller bytes. */
+    if (!header80 || !target || target_len != 32) return ESP_ERR_INVALID_ARG;
+    uint8_t nonzero = 0;
+    for (int i = 0; i < 32; ++i) nonzero |= target[i];
+    if (!nonzero) return ESP_ERR_INVALID_ARG;
+    uint8_t tmp[32], hash[32];
+#if MBEDTLS_VERSION_MAJOR >= 3
+    if (mbedtls_sha256(header80, 80, tmp, 0) != 0 ||
+        mbedtls_sha256(tmp, 32, hash, 0) != 0) return ESP_FAIL;
+#else
+    if (mbedtls_sha256_ret(header80, 80, tmp, 0) != 0 ||
+        mbedtls_sha256_ret(tmp, 32, hash, 0) != 0) return ESP_FAIL;
+#endif
+    for (int i = 0; i < 32; ++i) {
+        if (hash[31-i] < target[i]) return ESP_OK;
+        if (hash[31-i] > target[i]) return TOLLGATE_MINING_BELOW_TARGET;
+    }
     return ESP_OK;
 }
 

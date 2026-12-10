@@ -86,7 +86,7 @@ int main(void)
 
     printf("\n--- tollgate_core_mining_validate_share (stub) ---\n");
     esp_err_t vr = tollgate_core_mining_validate_share(NULL, 0, NULL, 0);
-    ASSERT(vr == ESP_OK, "validate share stub returns OK");
+    ASSERT(vr == ESP_ERR_INVALID_ARG, "invalid share fails closed");
 
     TEST_SUMMARY();
 }
