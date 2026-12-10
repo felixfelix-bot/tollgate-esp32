@@ -1,3 +1,4 @@
+#ifndef TOLLGATE_MINING_HTTP_TEST
 #include "tollgate_api.h"
 #include "tollgate_core_cashu.h"
 #include "tollgate_core_session.h"
@@ -24,6 +25,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include <string.h>
+#include <math.h>
 
 static const char *TAG = "tollgate_api";
 static httpd_handle_t s_api_server = NULL;
@@ -570,21 +572,40 @@ static esp_err_t api_get_mining_job(httpd_req_t *req)
     return ESP_OK;
 }
 
+#endif /* !TOLLGATE_MINING_HTTP_TEST */
+
+/* HTTP-only test build includes this handler with transport/accounting stubs. */
+static bool mining_json_uint32(const cJSON *item)
+{
+    return cJSON_IsNumber(item) && isfinite(item->valuedouble) &&
+           item->valuedouble >= 0 && item->valuedouble <= UINT32_MAX &&
+           floor(item->valuedouble) == item->valuedouble;
+}
+
+static void mining_write_be32(uint8_t *out, uint32_t value)
+{
+    out[0] = value >> 24;
+    out[1] = value >> 16;
+    out[2] = value >> 8;
+    out[3] = value;
+}
+
 static esp_err_t api_post_mining_share(httpd_req_t *req)
 {
     uint32_t client_ip = 0;
     get_client_ip(req, &client_ip);
 
-    int content_len = req->content_len;
-    if (content_len <= 0 || content_len > 512) {
+    /* Check before narrowing; reserve a separate byte for the terminator. */
+    size_t content_len = req->content_len;
+    if (content_len == 0 || content_len > 512) {
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, "{\"error\":\"invalid body\"}", 21);
         return ESP_OK;
     }
 
-    char body[512];
-    int total = 0;
+    char body[513];
+    size_t total = 0;
     while (total < content_len) {
         int r = httpd_req_recv(req, body + total, content_len - total);
         if (r <= 0) {
@@ -597,11 +618,11 @@ static esp_err_t api_post_mining_share(httpd_req_t *req)
     }
     body[total] = '\0';
 
-    cJSON *root = cJSON_Parse(body);
+    cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
     if (!root) {
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"invalid json\"}", 21);
+        httpd_resp_send(req, "{\"error\":\"invalid json\"}", 24);
         return ESP_OK;
     }
 
@@ -609,34 +630,47 @@ static esp_err_t api_post_mining_share(httpd_req_t *req)
     cJSON *j_nonce = cJSON_GetObjectItem(root, "nonce");
     cJSON *j_ntime = cJSON_GetObjectItem(root, "ntime");
     cJSON *j_version = cJSON_GetObjectItem(root, "version");
-    if (!j_job_id || !j_nonce || !j_ntime || !j_version) {
+    if (!mining_json_uint32(j_job_id) || !mining_json_uint32(j_nonce) ||
+        !mining_json_uint32(j_ntime) || !mining_json_uint32(j_version)) {
         cJSON_Delete(root);
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"missing fields\"}", 22);
+        httpd_resp_send(req, "{\"error\":\"invalid fields\"}", 26);
         return ESP_OK;
     }
 
     uint32_t job_id = (uint32_t)j_job_id->valuedouble;
     uint32_t nonce = (uint32_t)j_nonce->valuedouble;
     uint32_t ntime = (uint32_t)j_ntime->valuedouble;
+    uint32_t version = (uint32_t)j_version->valuedouble;
     cJSON_Delete(root);
 
     const stratum_job_t *job = stratum_proxy_get_current_job();
-    if (!job || !job->valid || job->job_id != job_id) {
-        httpd_resp_set_status(req, "400 Bad Request");
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"stale job\"}", 19);
-        return ESP_OK;
+    bool accepted = false;
+    /* submit_share cannot transport version rolling, so only validate the
+     * upstream job's version. Stale/unsupported shares are ordinary rejects. */
+    if (job && job->valid && job->job_id == job_id && job->version == version) {
+        uint8_t header[80];
+        /* Match the existing proxy/remote-miner big-endian scalar builders. */
+        mining_write_be32(header, version);
+        memcpy(header + 4, job->prevhash, 32);
+        memcpy(header + 36, job->merkle_root, 32);
+        mining_write_be32(header + 68, ntime);
+        mining_write_be32(header + 72, job->nbits);
+        mining_write_be32(header + 76, nonce);
+        /* parse_notify currently supplies an all-FF placeholder target.
+         * This local check alone therefore cannot authorize credit: upstream
+         * confirmed acceptance (not merely a successful write) is mandatory. */
+        if (tollgate_core_mining_validate_share(header, nonce, job->target,
+                                                job->target_len) == ESP_OK) {
+            accepted = stratum_client_submit_share(job_id, nonce, ntime) == ESP_OK;
+        }
     }
-
-    esp_err_t share_err = stratum_client_submit_share(job_id, nonce, ntime);
-    bool accepted = (share_err == ESP_OK);
 
     tollgate_core_mining_update_hashrate(client_ip, accepted);
     tollgate_mining_client_stats_t *stats = tollgate_core_mining_get_or_create_client(client_ip);
 
-    if (accepted) {
+    if (accepted && stats) {
         const tollgate_config_t *cfg = tollgate_config_get();
         double hashprice = tollgate_core_mining_get_current_hashprice();
         uint64_t allotment_ms = tollgate_core_mining_shares_to_allotment_ms(
@@ -662,6 +696,7 @@ static esp_err_t api_post_mining_share(httpd_req_t *req)
     return ESP_OK;
 }
 
+#ifndef TOLLGATE_MINING_HTTP_TEST
 static esp_err_t api_get_mining_stats(httpd_req_t *req)
 {
     stratum_proxy_stats_t proxy_stats;
@@ -897,3 +932,5 @@ void tollgate_api_stop(void)
         s_api_server = NULL;
     }
 }
+
+#endif /* !TOLLGATE_MINING_HTTP_TEST */
