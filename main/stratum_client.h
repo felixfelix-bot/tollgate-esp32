@@ -23,6 +23,10 @@ typedef struct {
 esp_err_t stratum_client_init(void);
 esp_err_t stratum_client_start(void);
 void stratum_client_stop(void);
+/* ESP_OK means confirmed acceptance only. Unknown/timeout is never credit.
+ * Call from a task other than the socket reader/token callback. */
+#define STRATUM_SUBMIT_REJECTED (0x7101)
+#define STRATUM_SUBMIT_TRANSPORT_ERROR ESP_FAIL
 esp_err_t stratum_client_submit_share(uint32_t job_id, uint32_t nonce, uint32_t ntime);
 const stratum_client_state_t *stratum_client_get_state(void);
 void stratum_client_tick(void);

@@ -11,6 +11,8 @@
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -21,6 +23,41 @@ static bool s_running = false;
 static uint32_t s_req_id = 1;
 static TaskHandle_t s_task_handle = NULL;
 static tollgate_stratum_token_cb s_token_cb = NULL;
+/* Reader owns reads; this mutex protects writes, transport lifetime and pending
+ * state. Never hold it while waiting for the reader to deliver a response. */
+static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_submit_lock;
+static SemaphoreHandle_t s_submit_done;
+static bool s_pending;
+static uint32_t s_pending_id;
+static esp_err_t s_submit_result;
+
+static void finish_submit(esp_err_t result)
+{
+    if (!s_pending) return;
+    s_pending = false;
+    s_submit_result = result;
+    xSemaphoreGive(s_submit_done);
+}
+
+static void handle_submit_response(cJSON *root)
+{
+    cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
+    cJSON *error = cJSON_GetObjectItemCaseSensitive(root, "error");
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_pending && cJSON_IsNumber(id) && id->valuedouble == (double)s_pending_id) {
+        /* Fail closed: only a matching strict true with explicit null error
+         * confirms acceptance. Missing/malformed fields never earn credit. */
+        if (error && !cJSON_IsNull(error))
+            finish_submit(STRATUM_SUBMIT_REJECTED);
+        else if (error && cJSON_IsBool(result))
+            finish_submit(cJSON_IsTrue(result) ? ESP_OK : STRATUM_SUBMIT_REJECTED);
+        else
+            finish_submit(STRATUM_SUBMIT_TRANSPORT_ERROR);
+    }
+    xSemaphoreGive(s_lock);
+}
 
 static int read_line(char *buf, int max_len)
 {
@@ -35,7 +72,7 @@ static int read_line(char *buf, int max_len)
         total++;
     }
     buf[total] = '\0';
-    return total;
+    return -1; /* Oversized/truncated frame is not a JSON-RPC response. */
 }
 
 static esp_err_t stratum_connect(const char *host, uint16_t port)
@@ -178,9 +215,11 @@ static void stratum_client_task(void *arg)
     const tollgate_config_t *cfg = tollgate_config_get();
 
     while (s_running) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         if (!s_state.connected) {
             esp_err_t err = stratum_connect(cfg->stratum_host, cfg->stratum_port);
             if (err != ESP_OK) {
+                xSemaphoreGive(s_lock);
                 ESP_LOGW(TAG, "Connection failed, retrying in 10s...");
                 vTaskDelay(pdMS_TO_TICKS(10000));
                 continue;
@@ -188,6 +227,7 @@ static void stratum_client_task(void *arg)
             send_subscribe();
             send_authorize();
         }
+        xSemaphoreGive(s_lock);
 
         char *recv_buf = malloc(2048);
         if (!recv_buf) {
@@ -197,18 +237,24 @@ static void stratum_client_task(void *arg)
         int len = read_line(recv_buf, 2048);
         if (len <= 0) {
             ESP_LOGW(TAG, "Connection lost");
+            free(recv_buf);
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            finish_submit(STRATUM_SUBMIT_TRANSPORT_ERROR);
             s_state.connected = false;
             if (s_transport) {
                 esp_transport_close(s_transport);
                 esp_transport_destroy(s_transport);
                 s_transport = NULL;
             }
+            xSemaphoreGive(s_lock);
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
 
-        cJSON *root = cJSON_Parse(recv_buf);
+        cJSON *root = cJSON_ParseWithOpts(recv_buf, NULL, true);
+        free(recv_buf);
         if (!root) continue;
+        handle_submit_response(root);
 
         cJSON *method = cJSON_GetObjectItemCaseSensitive(root, "method");
         if (method && cJSON_IsString(method)) {
@@ -236,20 +282,27 @@ static void stratum_client_task(void *arg)
         }
 
         cJSON_Delete(root);
-        free(recv_buf);
     }
 
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    finish_submit(STRATUM_SUBMIT_TRANSPORT_ERROR);
     if (s_transport) {
         esp_transport_close(s_transport);
         esp_transport_destroy(s_transport);
         s_transport = NULL;
     }
     s_state.connected = false;
+    xSemaphoreGive(s_lock);
     vTaskDelete(NULL);
 }
 
 esp_err_t stratum_client_init(void)
 {
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (!s_submit_lock) s_submit_lock = xSemaphoreCreateMutex();
+    if (!s_submit_done) s_submit_done = xSemaphoreCreateBinary();
+    if (!s_lock || !s_submit_lock || !s_submit_done) return ESP_FAIL;
+    s_pending = false;
     memset(&s_state, 0, sizeof(s_state));
     s_req_id = 1;
     return ESP_OK;
@@ -280,11 +333,16 @@ void stratum_client_stop(void)
 
 esp_err_t stratum_client_submit_share(uint32_t job_id, uint32_t nonce, uint32_t ntime)
 {
-    if (!s_state.connected || !s_transport) return ESP_FAIL;
-
+    if (!s_lock || !s_submit_lock || !s_submit_done) return STRATUM_SUBMIT_TRANSPORT_ERROR;
+    if (xSemaphoreTake(s_submit_lock, pdMS_TO_TICKS(10000)) != pdTRUE)
+        return STRATUM_SUBMIT_TRANSPORT_ERROR;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t status = STRATUM_SUBMIT_TRANSPORT_ERROR;
+    if (!s_state.connected || !s_transport || !s_req_id) goto unlock;
     const tollgate_config_t *cfg = tollgate_config_get();
 
     int en2_size = s_state.extranonce2_size > 0 ? s_state.extranonce2_size : 8;
+    if (en2_size > 32) goto unlock;
     char extranonce2_hex[65];
     memset(extranonce2_hex, '0', en2_size * 2);
     extranonce2_hex[en2_size * 2] = '\0';
@@ -293,19 +351,36 @@ esp_err_t stratum_client_submit_share(uint32_t job_id, uint32_t nonce, uint32_t 
     int len = tollgate_core_stratum_build_submit(submit, sizeof(submit), s_req_id++,
                                                    cfg->stratum_user, job_id,
                                                    extranonce2_hex, ntime, nonce);
-    if (len <= 0) return ESP_FAIL;
-
-    int written = esp_transport_write(s_transport, submit, len, 5000);
-    if (written < 0) {
-        ESP_LOGW(TAG, "Failed to submit share");
-        s_state.shares_rejected++;
-        return ESP_FAIL;
+    if (len <= 0) goto unlock;
+    xSemaphoreTake(s_submit_done, 0);
+    s_pending = true;
+    s_pending_id = s_req_id - 1;
+    s_submit_result = STRATUM_SUBMIT_TRANSPORT_ERROR;
+    int sent = 0;
+    while (sent < len) {
+        int n = esp_transport_write(s_transport, submit + sent, len - sent, 5000);
+        if (n <= 0 || n > len - sent) {
+            s_pending = false;
+            /* An incomplete JSON line poisons the stream. Only the reader
+             * destroys transport; force reconnect before another submit. */
+            s_state.connected = false;
+            goto unlock;
+        }
+        sent += n;
     }
-
-    s_state.shares_accepted++;
-    ESP_LOGI(TAG, "Share submitted: job=%lu nonce=%08lx en2_size=%d",
-             (unsigned long)job_id, (unsigned long)nonce, en2_size);
-    return ESP_OK;
+    xSemaphoreGive(s_lock);
+    xSemaphoreTake(s_submit_done, pdMS_TO_TICKS(10000));
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* Resolve timeout/response races under the same lock. Late replies to a
+     * retired request cannot credit this or any later submit. */
+    status = s_submit_result;
+    s_pending = false;
+    if (status == ESP_OK) s_state.shares_accepted++;
+    else if (status == STRATUM_SUBMIT_REJECTED) s_state.shares_rejected++;
+unlock:
+    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_submit_lock);
+    return status;
 }
 
 const stratum_client_state_t *stratum_client_get_state(void)
